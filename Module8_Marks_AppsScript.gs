@@ -10,7 +10,7 @@
  * Sheets it keeps:  Roster (paste the class list: Sl. No., Name, Email, Team) · Attendance (sign-ins)
  *                   Rounds (every individual round received) · Group (every team card received)
  *                   Closed (rounds and team cards the faculty has closed) · Marks (one row per participant)
- *                   Manual (paste backup codes here, then Module 8 → Score pasted backups)
+ *                   Manual (backup codes: Module 8 → Import backups from Gmail, or paste by hand; then Score pasted backups)
  * Faculty may edit the Points column of a Group row (e.g. to mark a written answer down); Refresh marks
  * recalculates from Points ÷ Out of.
  */
@@ -31,7 +31,7 @@ const HEAD = {
   Group: ["Received (IST)", "Session", "Team", "Scribe email", "Scribe name", "Points", "Out of", "Percent", "Status", "Answers"],
   Closed: ["Round or card", "When (IST)", "When (ms)", "Action"],
   Marks: ["Sl. No.", "Email", "Name", "Team", "S3 quiz %", "S3 card %", "S3 marks (/" + (WEIGHTS.s3_quiz + WEIGHTS.s3_group) + ")", "S4 quiz %", "S4 card %", "S4 marks (/" + (WEIGHTS.s4_quiz + WEIGHTS.s4_group) + ")", "Rounds counted", "Notes"],
-  Manual: ["Paste one backup code per row in column A, then Module 8 → Score pasted backups", "Result"],
+  Manual: ["Backup code(s): paste one email's text per row, or use Module 8 → Import backups from Gmail; then Score pasted backups", "Result", "Sender (optional)", "Email date", "Gmail message id"],
 };
 
 function setup() { ensureSheets_(); refreshMarks_(); return "ready"; }
@@ -39,12 +39,14 @@ function setup() { ensureSheets_(); refreshMarks_(); return "ready"; }
 function onOpen() {
   SpreadsheetApp.getUi().createMenu("Module 8")
     .addItem("Refresh marks", "refreshMarks")
+    .addItem("Import backups from Gmail", "importBackupsFromGmail")
     .addItem("Score pasted backups", "scorePastedBackups")
     .addToUi();
 }
 // public names for the menu and the editor's Run list (names ending in _ are private in Apps Script)
 function refreshMarks() { return refreshMarks_(); }
 function scorePastedBackups() { return scoreManual_(); }
+function importBackupsFromGmail() { return importGmail_(); }
 
 function ensureSheets_() {
   const ss = SpreadsheetApp.getActive();
@@ -82,6 +84,15 @@ function roster_() {   // email → { sl, name, team }; empty object when no ros
   const out = {};
   rows_("Roster").forEach(function (x) { const e = email_(x[2]); if (e) out[e] = { sl: x[0], name: clean_(x[1], 80), team: Number(x[3]) || "" }; });
   return out;
+}
+const SEAL_FROM = "2026-11-29";   // pages built before this date did not seal their work
+function fnv_(s) { let h = 2166136261; for (const c of s) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); } return h >>> 0; }
+function canon_(o) { o = o || {}; return JSON.stringify(Object.keys(o).sort().map(function (k) { return [k, o[k] === undefined ? null : o[k]]; })); }
+function sealCheck_(d, round, at) {   // "" when fine; otherwise a note for the Check column
+  const salt = "m8|" + String(d.session) + "|iimt-cto";
+  const s = [String(d.session), round, String(d.email || "").toLowerCase(), canon_(d.answers), at, salt].join("|");
+  if (d.seal) return d.seal === fnv_(s).toString(16) + "-" + fnv_(salt + s).toString(16) ? "" : "SEAL MISMATCH: code was edited after the work was done";
+  return String(at || "").slice(0, 10) >= SEAL_FROM ? "no seal on a pasted code (should have one) — check" : "";
 }
 function shortName_(n) { const p = String(n || "").trim().split(/\s+/); return p.length > 1 ? p[0] + " " + p[p.length - 1].charAt(0) + "." : p[0]; }
 
@@ -170,9 +181,11 @@ function round_(d, when, manual) {
   else if (st.revealed && t > st.revealed) status = finOk && fi <= st.revealed ? LATE : "after the answers were shown";
   else if (closed && t > closed + GRACE_MS) status = finOk && fi <= closed + GRACE_MS ? LATE : "after the round closed";
   if (manual && status === "counted") status = "counted (pasted backup — check)";
-  let check = "";
-  if (t0 && fi && fi - t0 > (ids.length * SECS + 45) * 1000) check = "took longer than the timers allow";
-  if (t0 && fi && fi < t0) check = "device clock inconsistent";
+  const seal = manual ? sealCheck_(d, round, d.finishedAt) : "";
+  if (seal.indexOf("SEAL MISMATCH") === 0 && status.indexOf("counted") === 0) status = "not counted: seal mismatch (edit this cell to 'counted' to overrule)";
+  let check = [seal, manual && manual.sender && manual.sender !== email ? "emailed from " + manual.sender : ""].filter(String).join("; ");
+  if (t0 && fi && fi - t0 > (ids.length * SECS + 45) * 1000) check = (check ? check + "; " : "") + "took longer than the timers allow";
+  if (t0 && fi && fi < t0) check = (check ? check + "; " : "") + "device clock inconsistent";
   SpreadsheetApp.getActive().getSheetByName("Rounds").appendRow([ist_(when), session, round, email, clean_(d.name, 80), Number(d.team) || "", pts, max, answered, status,
     JSON.stringify(ans).slice(0, 2000), clean_(d.startedAt, 40), clean_(d.finishedAt, 40), check]);
   return { ok: true, status: status, points: status.indexOf("counted") === 0 ? pts : 0, outOf: max };
@@ -206,6 +219,12 @@ function group_(d, when, manual) {
   if (t > deadline_(session)) status = "after the deadline";
   else if (closed && t > closed + GRACE_MS) status = "after the cards closed";
   if (manual && status === "counted") status = "counted (pasted backup — check)";
+  if (d.draft) status = "member's copy (used only if no scribe card arrives)";
+  else if (manual) {
+    const seal = sealCheck_(d, "card", d.sentAt), from = manual.sender && manual.sender !== email_(d.email) ? "emailed from " + manual.sender : "";
+    if (seal.indexOf("SEAL MISMATCH") === 0 && status.indexOf("counted") === 0) status = "not counted: seal mismatch (edit this cell to 'counted' to overrule)";
+    else if (seal || from) status += " · " + [seal, from].filter(String).join("; ");
+  }
   const pct = s.max ? Math.round(s.pts / s.max * 1000) / 10 : 0;
   SpreadsheetApp.getActive().getSheetByName("Group").appendRow([ist_(when), session, team, email_(d.email), clean_(d.name, 80), s.pts, s.max, pct, status, JSON.stringify(d.answers || {}).slice(0, 5000)]);
   return { ok: true, status: status, points: s.pts, outOf: s.max, percent: pct };
@@ -220,7 +239,7 @@ function refreshMarks_() {
   ensureSheets_();
   const ros = roster_(), useRoster = Object.keys(ros).length > 0;
   const people = {}, notes = {};
-  const note = function (e, t) { notes[e] = (notes[e] ? notes[e] + "; " : "") + t; };
+  const note = function (e, t) { if ((notes[e] || "").split("; ").indexOf(t) < 0) notes[e] = (notes[e] ? notes[e] + "; " : "") + t; };
   const person = function (email, name, team) { return people[email] || (people[email] = { name: name, team: team, pts: { "3": 0, "4": 0 }, n: 0 }); };
   Object.keys(ros).forEach(function (e) { person(e, ros[e].name, ros[e].team); });
   rows_("Attendance").forEach(function (x) { const e = String(x[2]).toLowerCase(); if (e && !people[e]) person(e, x[3], x[4]); });
@@ -231,21 +250,24 @@ function refreshMarks_() {
     if (String(x[9]).indexOf("counted") === 0) {
       p.pts[String(x[1])] += Number(x[6]) || 0; p.n++;
       if (x[13]) note(email, x[2] + ": " + x[13]);
-      if (String(x[9]).indexOf("check") > 0) note(email, x[2] + ": " + String(x[9]).replace(/^counted \(|\)$/g, ""));
+      if (String(x[9]).indexOf("pasted backup") > 0) note(email, "S" + x[1] + " from a pasted backup");
+      else if (String(x[9]).indexOf("check") > 0) note(email, x[2] + ": " + String(x[9]).replace(/^counted \(|\)$/g, ""));
     }
     else if (String(x[9]).indexOf("after") === 0) note(email, x[2] + " " + x[9]);
   });
   // team cards: the latest card that arrived before the cards closed; if none, the first late one (flagged)
-  const card = { "3": {}, "4": {} }, late = { "3": {}, "4": {} }, scribes = { "3": {}, "4": {} };
+  const card = { "3": {}, "4": {} }, late = { "3": {}, "4": {} }, draft = { "3": {}, "4": {} }, scribes = { "3": {}, "4": {} };
   rows_("Group").forEach(function (x) {
     const s = String(x[1]), t = String(x[2]), pct = Number(x[6]) ? Math.round(Number(x[5]) / Number(x[6]) * 1000) / 10 : 0;
     (scribes[s][t] = scribes[s][t] || {})[String(x[3])] = 1;
     if (String(x[8]).indexOf("counted") === 0) card[s][t] = pct;
     else if (String(x[8]) === "after the cards closed" && late[s][t] === undefined) late[s][t] = pct;
+    else if (String(x[8]).indexOf("member's copy") === 0) draft[s][t] = Math.max(draft[s][t] || 0, pct);
   });
   const cardFor = function (s, t, e) {
     if (card[s][t] !== undefined) { if (Object.keys(scribes[s][t]).length > 1) note(e, "S" + s + " card: more than one scribe submitted — check"); return card[s][t]; }
     if (late[s][t] !== undefined) { note(e, "S" + s + " card arrived after the cards closed — counted, check"); return late[s][t]; }
+    if (draft[s][t] !== undefined) { note(e, "S" + s + " card: no scribe card arrived; a team member's copy was used — check"); return draft[s][t]; }
     return 0;
   };
   const out = Object.keys(people).sort().map(function (email) {
@@ -275,20 +297,53 @@ function leaderboard_(session) {
   return Object.keys(tot).map(function (e) { return tot[e]; }).sort(function (a, b) { return b.points - a.points; }).slice(0, 10);
 }
 
+function codesIn_(raw) {   // every backup code in a pasted email: tolerant of line breaks, quotes and surrounding text
+  raw = String(raw || "").trim();
+  if (raw.charAt(0) === "[" || raw.charAt(0) === "{") { const j = JSON.parse(raw); return Array.isArray(j) ? j : [j]; }
+  const out = [], runs = raw.match(/[A-Za-z0-9+\/=\s]{120,}/g) || [];
+  runs.forEach(function (r) {
+    const b = r.replace(/\s+/g, "");
+    if (b.length < 80) return;
+    try { const j = JSON.parse(Utilities.newBlob(Utilities.base64Decode(b)).getDataAsString("UTF-8")); (Array.isArray(j) ? j : [j]).forEach(function (x) { if (x && x.type) out.push(x); }); } catch (e) {}
+  });
+  return out;
+}
 function scoreManual_() {
   ensureSheets_();
   const sh = SpreadsheetApp.getActive().getSheetByName("Manual");
   const v = sh.getDataRange().getValues();
+  let n = 0;
   for (let i = 1; i < v.length; i++) {
     if (!v[i][0] || v[i][1]) continue;
     let res;
     try {
-      const raw = String(v[i][0]).trim();
-      const list = JSON.parse(raw.charAt(0) === "{" || raw.charAt(0) === "[" ? raw : Utilities.newBlob(Utilities.base64Decode(raw)).getDataAsString());
-      const items = Array.isArray(list) ? list : [list];
-      res = items.map(function (d) { const r = handle_(d, d.sentAt ? new Date(d.sentAt) : now_(), true); return (d.round || d.type) + ": " + (r.status || r.error || "ok"); }).join(" · ");
+      const items = codesIn_(v[i][0]);
+      if (!items.length) throw "no backup code found in this cell";
+      const sender = email_(String(v[i][2] || "").replace(/^.*<|>.*$/g, ""));
+      res = items.map(function (d) { const r = handle_(d, d.sentAt ? new Date(d.sentAt) : now_(), { sender: sender }); return (d.round || (d.draft ? "member card" : d.type)) + ": " + (r.status || r.error || "ok"); }).join(" · ");
+      n++;
     } catch (err) { res = "could not read: " + err; }
     sh.getRange(i + 1, 2).setValue(res);
   }
   refreshMarks_();
+  return n;
+}
+function importGmail_() {   // pulls codes from emails with "Module 8 backup" in the subject: the body and any .txt attachment
+  ensureSheets_();
+  const sh = SpreadsheetApp.getActive().getSheetByName("Manual");
+  const seen = {}; sh.getDataRange().getValues().slice(1).forEach(function (r) { if (r[4]) seen[String(r[4])] = 1; });
+  const rows = [];
+  GmailApp.search('subject:"Module 8 backup"', 0, 300).forEach(function (th) {
+    th.getMessages().forEach(function (m) {
+      if (seen[m.getId()]) return;
+      let text = m.getPlainBody() || "";
+      m.getAttachments().forEach(function (a) { if (/\.txt$/i.test(a.getName())) text += "\n" + a.getDataAsString("UTF-8"); });
+      if (!codesIn_(text).length) return;
+      rows.push([text.slice(0, 45000), "", m.getFrom(), m.getDate(), m.getId()]);
+    });
+  });
+  if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, 5).setValues(rows);
+  const scored = scoreManual_();
+  SpreadsheetApp.getActive().toast(rows.length + " new email(s) imported; " + scored + " row(s) scored. Check the Result column.", "Module 8", 8);
+  return rows.length;
 }
